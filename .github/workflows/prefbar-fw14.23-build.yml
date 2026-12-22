@@ -1,0 +1,148 @@
+name: PrefBar FW 14.23 reproducible build
+
+on:
+  push:
+    branches:
+      - ci/fw14.23-sdk-repro-build
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SDK_COMMIT: c733146e790f7f14aad2cc16e600fdce2ddedd90
+  SDK_DIR: ${{ github.workspace }}/.sdk/ps5-payload-sdk
+
+jobs:
+  build:
+    name: Ubuntu hosted build, tests, and static ELF checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout PrefBar source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          path: prefbar
+          persist-credentials: false
+
+      - name: Checkout official PS5 Payload SDK at pinned commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ps5-payload-dev/sdk
+          ref: c733146e790f7f14aad2cc16e600fdce2ddedd90
+          path: sdk-src
+          persist-credentials: false
+
+      - name: Install Ubuntu build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential clang-18 lld-18 llvm-18 mingw-w64 \
+            cmake ninja-build meson python3 python3-pyelftools \
+            binutils file zip
+
+      - name: Record provenance and verify firmware definition
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          {
+            echo "PrefBar commit: $(git -C prefbar rev-parse HEAD)"
+            echo "PrefBar branch/ref: ${GITHUB_REF}"
+            echo "SDK repository: https://github.com/ps5-payload-dev/sdk"
+            echo "SDK commit: $(git -C sdk-src rev-parse HEAD)"
+            echo "Runner: ${RUNNER_OS} / ${ImageOS:-unknown}"
+            echo "Started UTC: $(date -u +%FT%TZ)"
+          } | tee evidence/provenance.txt
+          test "$(git -C sdk-src rev-parse HEAD)" = "$SDK_COMMIT"
+          git -C sdk-src show -s --format=fuller HEAD | tee -a evidence/provenance.txt
+          git -C sdk-src grep -n -F 'case 0x14230000:' HEAD -- crt/kernel.c | tee evidence/fw-definition.txt
+          test -s evidence/fw-definition.txt
+
+      - name: Build and install pinned SDK from its official source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$SDK_DIR" evidence
+          export DESTDIR="$SDK_DIR"
+          export PS5_PAYLOAD_SDK="$SDK_DIR"
+          export LLVM_CONFIG=llvm-config-18
+          {
+            echo "=== SDK source make install ==="
+            make -C sdk-src -j2 install
+            echo "=== SDK C++ runtimes (official SDK libcxx.sh; upstream LLVM 18.1.8 source release) ==="
+            bash sdk-src/libcxx.sh
+          } 2>&1 | tee evidence/sdk-build.log
+
+      - name: Verify SDK tools and runtime libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "SDK root: $SDK_DIR"
+            for tool in prospero-cmake prospero-objdump prospero-clang prospero-clang++ prospero-lld; do
+              test -x "$SDK_DIR/bin/$tool"
+              printf '%s: ' "$tool"
+              ls -l "$SDK_DIR/bin/$tool"
+            done
+            for lib in libc++.a libc++abi.a libunwind.a; do
+              found="$(find "$SDK_DIR/target" -type f -name "$lib" -print -quit)"
+              test -n "$found"
+              echo "$lib: $found"
+            done
+            test -f "$SDK_DIR/crt/crt1.o" || find "$SDK_DIR" -type f -name 'crt1.o' -print -quit | grep -q .
+            echo "Installed SDK files: $(find "$SDK_DIR" -type f | wc -l)"
+          } 2>&1 | tee evidence/sdk-verification.log
+
+      - name: Run PrefBar host tests
+        shell: bash
+        working-directory: prefbar
+        run: |
+          set -euo pipefail
+          make test 2>&1 | tee ../evidence/prefbar-tests.log
+
+      - name: Build PS5 payload and run project ELF release checks
+        shell: bash
+        working-directory: prefbar
+        env:
+          PS5_PAYLOAD_SDK: ${{ env.SDK_DIR }}
+        run: |
+          set -euo pipefail
+          make payload 2>&1 | tee ../evidence/prefbar-ps5-build.log
+          test -s dist/Prefbar_V0.4.0.elf
+          test -s build-ps5/PrefBar_controller_v0.4.0.elf
+          test -s build-ps5/PrefBar_ShellUI_v0.4.0.elf
+          python3 scripts/tools/verify_release.py
+          file dist/Prefbar_V0.4.0.elf build-ps5/PrefBar_controller_v0.4.0.elf build-ps5/PrefBar_ShellUI_v0.4.0.elf | tee ../evidence/elf-file-types.txt
+          "$PS5_PAYLOAD_SDK/bin/prospero-objdump" -f dist/Prefbar_V0.4.0.elf | tee ../evidence/elf-header.txt
+          sha256sum dist/Prefbar_V0.4.0.elf build-ps5/PrefBar_controller_v0.4.0.elf build-ps5/PrefBar_ShellUI_v0.4.0.elf | tee ../evidence/SHA256SUMS.txt
+          {
+            echo "Build completed UTC: $(date -u +%FT%TZ)"
+            echo "No ELF was executed; no PS5 device was contacted."
+          } | tee -a ../evidence/provenance.txt
+
+      - name: Publish ELF payload artifact (successful builds only)
+        if: success()
+        uses: actions/upload-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: PrefBar-FW14.23-${{ github.sha }}
+          path: |
+            prefbar/dist/Prefbar_V0.4.0.elf
+            prefbar/build-ps5/PrefBar_controller_v0.4.0.elf
+            prefbar/build-ps5/PrefBar_ShellUI_v0.4.0.elf
+            evidence/SHA256SUMS.txt
+            evidence/provenance.txt
+            evidence/fw-definition.txt
+            evidence/elf-file-types.txt
+            evidence/elf-header.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Preserve logs and provenance even on failure
+        if: always()
+        uses: actions/upload-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: PrefBar-build-logs-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 30
