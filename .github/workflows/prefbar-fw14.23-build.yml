@@ -127,7 +127,7 @@ jobs:
           test -s dist/Prefbar_V0.4.0.elf
           test -s build-ps5/PrefBar_controller_v0.4.0.elf
           test -s build-ps5/PrefBar_ShellUI_v0.4.0.elf
-          python3 scripts/tools/verify_release.py
+          python3 scripts/tools/verify_release.py build-ps5/PrefBar_controller_v0.4.0.elf build-ps5/PrefBar_ShellUI_v0.4.0.elf
           file dist/Prefbar_V0.4.0.elf build-ps5/PrefBar_controller_v0.4.0.elf build-ps5/PrefBar_ShellUI_v0.4.0.elf | tee ../evidence/elf-file-types.txt
           "$OBJDUMP" -f dist/Prefbar_V0.4.0.elf | tee ../evidence/elf-header.txt
           sha256sum dist/Prefbar_V0.4.0.elf build-ps5/PrefBar_controller_v0.4.0.elf build-ps5/PrefBar_ShellUI_v0.4.0.elf | tee ../evidence/SHA256SUMS.txt
