@@ -79,7 +79,7 @@ jobs:
           set -euo pipefail
           {
             echo "SDK root: $SDK_DIR"
-            for tool in prospero-cmake prospero-objdump prospero-clang prospero-clang++ prospero-lld; do
+            for tool in prospero-cmake prospero-clang prospero-clang++ prospero-lld; do
               test -x "$SDK_DIR/bin/$tool"
               printf '%s: ' "$tool"
               ls -l "$SDK_DIR/bin/$tool"
@@ -91,6 +91,22 @@ jobs:
             done
             test -f "$SDK_DIR/crt/crt1.o" || find "$SDK_DIR" -type f -name 'crt1.o' -print -quit | grep -q .
             echo "Installed SDK files: $(find "$SDK_DIR" -type f | wc -l)"
+            LLVM_OBJDUMP="$(llvm-config-18 --bindir)/llvm-objdump"
+            test -x "$LLVM_OBJDUMP"
+            echo "Compatible official LLVM tool: $LLVM_OBJDUMP"
+            "$LLVM_OBJDUMP" --version | tee evidence/objdump-version.txt
+            "$LLVM_OBJDUMP" --help | grep -F -- '--disassemble-symbols=<value>'
+            "$LLVM_OBJDUMP" --help | grep -F -- '--file-headers'
+            source "$SDK_DIR/toolchain/prospero.sh"
+            make -C sdk-src/samples/hello_world clean all
+            SDK_SAMPLE="sdk-src/samples/hello_world/hello_world.elf"
+            test -s "$SDK_SAMPLE"
+            "$LLVM_OBJDUMP" -f "$SDK_SAMPLE" | tee evidence/sdk-sample-elf-header.txt
+            grep -q 'elf64-x86-64' evidence/sdk-sample-elf-header.txt
+            "$LLVM_OBJDUMP" -d --disassemble-symbols=main "$SDK_SAMPLE" | tee evidence/sdk-sample-main-disassembly.txt
+            grep -q '<main>:' evidence/sdk-sample-main-disassembly.txt
+            printf '%s\n' "$LLVM_OBJDUMP" | tee evidence/objdump-tool.txt
+            echo "OBJDUMP=$LLVM_OBJDUMP" >> "$GITHUB_ENV"
           } 2>&1 | tee evidence/sdk-verification.log
 
       - name: Run PrefBar host tests
@@ -113,7 +129,7 @@ jobs:
           test -s build-ps5/PrefBar_ShellUI_v0.4.0.elf
           python3 scripts/tools/verify_release.py
           file dist/Prefbar_V0.4.0.elf build-ps5/PrefBar_controller_v0.4.0.elf build-ps5/PrefBar_ShellUI_v0.4.0.elf | tee ../evidence/elf-file-types.txt
-          "$PS5_PAYLOAD_SDK/bin/prospero-objdump" -f dist/Prefbar_V0.4.0.elf | tee ../evidence/elf-header.txt
+          "$OBJDUMP" -f dist/Prefbar_V0.4.0.elf | tee ../evidence/elf-header.txt
           sha256sum dist/Prefbar_V0.4.0.elf build-ps5/PrefBar_controller_v0.4.0.elf build-ps5/PrefBar_ShellUI_v0.4.0.elf | tee ../evidence/SHA256SUMS.txt
           {
             echo "Build completed UTC: $(date -u +%FT%TZ)"
